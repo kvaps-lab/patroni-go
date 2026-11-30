@@ -1,0 +1,11 @@
+patroni-go
+Copyright 2026 The patroni-go Authors
+
+This product is licensed under the Apache License, Version 2.0 (see LICENSE).
+
+It is a Go port of Patroni (https://github.com/patroni/patroni), based on the upstream source at
+commit 235fdb3990513c7852da8dc51e9cb92b6d0e4907, which is licensed under the MIT license:
+
+    Copyright (c) 2025 Compose, Zalando SE, Patroni Contributors
+
+The upstream license text is reproduced in third_party/upstream/LICENSE.
