@@ -36,3 +36,33 @@ Known behaviour differences (all in degenerate corners):
 - `auth={'username': None}` does not crash here the way `Member.conn_kwargs` can (KeyError) upstream.
 
 Next: the DCS interface plus an in-memory fake implementing it (with CAS semantics), so the HA loop port has something to run against; then the first slice of `ha.py` (bootstrap + leader acquisition) against fake DCS and fake PostgreSQL.
+
+## 2026-11-30: the DCS interface and the in-memory fake
+
+Second step: `dcs.Backend` + `dcs.Client` + `internal/dcs/mem`, behaviour-first as usual.
+
+What is ported:
+- `internal/dcs/paths.go`: the `AbstractDCS.client_path()` key layout (`/namespace/scope/...`, slashes collapsed, default namespace `service`).
+- `internal/dcs/loader.go`: `ClusterFromNodes` ports the `_cluster_from_nodes` loader shared by the etcd/consul/zookeeper backends — leader name resolving to the published member (bare member otherwise), leader version `max(index, modified+1)`, members = direct children of `members/` in lexicographic key order, `/status` falling back to legacy `optime/leader`, failsafe decode, and a whole cluster load failing on an unparseable failover `scheduled_at` (upstream raises while building). Also the permanent-slot classification (`is_physical_slot`/`is_logical_slot`, `GlobalConfig.permanent_slots` precedence `permanent_replication_slots` → `permanent_slots` → `slots`) as far as the retain-slots bookkeeping needs.
+- `internal/dcs/dcs.go`: `Backend` (the abstract primitives) and `Client` (the generic AbstractDCS behaviour): cluster cache valid for a TTL, `last_seen`, `/status` and `/failsafe` change detection, the legacy `optime/leader` write when `cluster.min_version < (2, 1, 0)`, `update_leader` orchestration with `_build_retain_slots` (bug-for-bug: `found_self` is evaluated against the LAST member, so a nostream node keeps its slot unless its key sorts last), the retention reset in `acquire_leader_lock`, `manual_failover` (Python isoformat `scheduled_at`), `delete_leader`, and `sync_state`/`write_sync_state` with sorted standby list and JSON nulls.
+- `internal/dcs/mem`: the in-memory backend. One `mem.State` simulates the DCS content of a cluster; each `mem.Store` is one node's client. Etcd-like CAS (`prevExist`/`prevValue`/`prevIndex`), key TTLs on an injectable clock, a global revision counter, error injection via `Store.Err`.
+
+Design decisions:
+- Following the upstream `@catch_return_false_exception`/`@catch_*_errors` decorators, Backend primitives collapse communication failures into `false`; only `LoadCluster` surfaces an error, wrapped by the client in `*dcs.Error` (the DCSError port). `UpdateLeader` on a missing leader key re-acquires it, like etcd does on EtcdKeyNotFound.
+- Change detection compares canonical JSON (`encoding/json` sorts map keys), which absorbs int64-vs-float64 the way Python's `deep_compare` does over parsed JSON.
+- Member/leader sessions in the loader carry the key TTL as its stringified seconds, exactly what etcd's `Member.from_node(..., node.ttl, ...` exposes.
+
+Things that bit me, for the record:
+- Go typed-nil trap: `update_leader` must pass `retain_slots` ALWAYS (nil when empty), like upstream passes None — omitting the key makes `write_status` carry the old value over, and a nil `[]string` inside an `any` is not `== nil` for the nil-dropping filter (`isNilValue` now handles it).
+- `truthy` needed a `[]string` case: an empty `[]string{}` fell into `default: true` and got carried over where Python's `[]` is falsy.
+- My own test compared `store.Value`'s JSON string against the version after "fixing" a type mismatch the wrong way; the debug detour (same body passing under a different test name) was entirely self-inflicted.
+
+Not ported yet: `watch`/long-polling (next, the HA loop needs it), the MPP loaders, `RemoteMember`, `deep_compare` beyond canonical JSON, the Kubernetes backend itself.
+
+Known behaviour differences:
+- A `/failsafe` key holding a JSON list decodes to nil here (upstream keeps the list).
+- `write_sync_state` renders an empty leader as "" rather than null; HA always passes a real name.
+- `UpdateLeader` with a nil cluster/leader returns false where upstream raises AssertionError.
+
+Next: the first slice of `patroni/ha.py` — bootstrap + leader acquisition — driven against fake DCS and a fake PostgreSQL controller; that will tell us what `watch` needs to look like.
+
